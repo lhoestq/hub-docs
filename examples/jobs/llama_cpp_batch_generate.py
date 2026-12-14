@@ -42,6 +42,12 @@ https://github.com/abetlen/llama-cpp-python/blob/main/examples/high_level_api/hi
 `verbose=False` keeps the `llama_print_help: try '--help' for more info` banner out
 of the way: it is llama.cpp's own startup message, not a Job error, and with a
 model loaded it is always followed by real work.
+
+Two arguments are easy to leave at their defaults and regret later. `--n-ctx` is
+the context window: llama-cpp-python starts with 512 tokens, which is smaller than
+a fair share of the prompts in a real dataset, and a prompt with no room left in it
+is an error rather than a truncated answer. `--n-gpu-layers` is 0 because this is a
+CPU build.
 """
 
 import argparse
@@ -60,6 +66,7 @@ def main():
     parser.add_argument("--dataset", default="trl-lib/Capybara")
     parser.add_argument("--split", default="train[:20]")
     parser.add_argument("--max-tokens", type=int, default=128)
+    parser.add_argument("--n-ctx", type=int, default=4096)
     parser.add_argument("--n-gpu-layers", type=int, default=0)
     parser.add_argument("--chunk-size", type=int, default=1000)
     parser.add_argument("--output-dir", default="/output")
@@ -70,9 +77,11 @@ def main():
     llm = Llama.from_pretrained(
         repo_id=args.repo_id,
         filename=args.filename,
+        n_ctx=args.n_ctx,
         n_gpu_layers=args.n_gpu_layers,  # -1 offloads every layer, on a CUDA build
         verbose=False,
     )
+    print(f"{args.filename} loaded, context window {llm.n_ctx()} tokens")
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -90,22 +99,47 @@ def main():
         # column. Change this line to match the columns of your own dataset.
         prompts = [row["messages"][0]["content"] for row in rows]
 
-        answers = []
-        for prompt in prompts:
-            result = llm(prompt, max_tokens=args.max_tokens)
-            answers.append(result["choices"][0]["text"])
+        rows_out = []
+        for offset, prompt in enumerate(prompts):
+            index = start + offset
+            try:
+                # A chat call, not a raw completion: this applies the chat template
+                # baked into the GGUF file, so an Instruct model answers the prompt
+                # instead of continuing it. Sampling defaults are llama-cpp-python's
+                # own here, not the model's generation_config.
+                completion = llm.create_chat_completion(
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=args.max_tokens,
+                )
+                rows_out.append(
+                    {
+                        "row": index,
+                        "prompt": prompt,
+                        "answer": completion["choices"][0]["message"]["content"],
+                    }
+                )
+            except Exception as error:
+                # A prompt that does not fit in --n-ctx raises here. Record it and
+                # carry on: one oversized row should not cost you the whole chunk.
+                # Note the chunk is then complete as far as this run is concerned,
+                # so a rerun skips it: fix --n-ctx before the next one.
+                print(f"row {index}: {error}")
+                # The failed call can leave the prompt sitting in the key/value
+                # cache even though nothing was generated, and then every token of
+                # the next row attends over it. Measured on a Job: the row after an
+                # oversized one took 326s with the cache left alone, 92s after this
+                # reset. So clear it before moving on.
+                llm.reset()
+                rows_out.append({"row": index, "prompt": prompt, "error": str(error)})
 
-        lines = [
-            json.dumps({"row": start + offset, "prompt": prompt, "answer": answer})
-            for offset, (prompt, answer) in enumerate(zip(prompts, answers))
-        ]
+        lines = [json.dumps(record) for record in rows_out]
         # Renamed into place, so a chunk is only visible once it is complete and a
         # Job killed mid-write does not leave a partial file a rerun would trust.
         tmp_path = path.with_suffix(".jsonl.tmp")
         tmp_path.write_text("\n".join(lines) + "\n")
         path.parent.mkdir(parents=True, exist_ok=True)
         os.replace(tmp_path, path)
-        print(f"wrote {len(answers)} rows to {path.name}")
+        print(f"wrote {len(rows_out)} rows to {path.name}")
         written += 1
 
     print(f"{written} chunks written, {skipped} skipped, output in {output_dir}")
